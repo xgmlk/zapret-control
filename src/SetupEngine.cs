@@ -162,6 +162,13 @@ namespace ZapretControl
 
         public static void Update(SetupOptions options, Action<string> log)
         {
+            UpdateWithAfterAcquire(options, log, null);
+        }
+
+        // Opt-in integration-test hook; production always passes null.
+        internal static void UpdateWithAfterAcquire(
+            SetupOptions options, Action<string> log, Action afterAcquire)
+        {
             RequireAdmin();
             SetupOptions value = options ?? new SetupOptions();
             string target = AppPaths.TargetInstallDirectory;
@@ -187,12 +194,23 @@ namespace ZapretControl
             BackupFile(Path.Combine(target, AppInfo.GuiFileName), backup);
             BackupFile(Path.Combine(target, AppInfo.CliFileName), backup);
             BackupFile(Path.Combine(target, AppInfo.SetupFileName), backup);
+            string payload = AppPaths.TargetPayloadDirectory;
+            bool previousRunning = ZapretService.GetStatus().State == ZapretState.Running;
+            bool previousService = NativeService.Exists(AppInfo.ServiceName);
+            bool? previousAutoStart = previousService
+                ? (bool?)NativeService.IsAutoStart(AppInfo.ServiceName) : null;
+            string previousStrategy = ServiceManager.GetCurrentStrategyName();
+            int previousIface = AppPaths.GetServiceIfaceIndex();
+            PayloadUpdateResult payloadSwap = null;
 
             try
             {
                 WriteApplicationFiles(target, log);
-                AcquirePayload(value, target, log);
-                string payload = AppPaths.TargetPayloadDirectory;
+                payloadSwap = AcquirePayload(value, target, log);
+                if (afterAcquire != null)
+                {
+                    afterAcquire();
+                }
                 string validationError;
                 if (!PayloadManager.ValidatePayloadRoot(payload, out validationError))
                 {
@@ -200,7 +218,7 @@ namespace ZapretControl
                         "Payload zapret не установлен: " + validationError);
                 }
 
-                bool wasRunning = ZapretService.GetStatus().State == ZapretState.Running;
+                bool wasRunning = previousRunning;
                 string strategy = value.Strategy;
                 if (string.IsNullOrEmpty(strategy))
                 {
@@ -234,8 +252,8 @@ namespace ZapretControl
                     }
                     if ((wasRunning || value.StartService) && !serviceResult.Started)
                     {
-                        Log(log, "Предупреждение: служба создана, но не запустилась. " +
-                                 serviceResult.Error);
+                        throw new InvalidOperationException(
+                            "Новая служба не запустилась: " + serviceResult.Error);
                     }
                 }
 
@@ -262,18 +280,46 @@ namespace ZapretControl
                     target,
                     Path.Combine(target, AppInfo.SetupFileName),
                     PayloadManager.GetVersion(payload));
-                PruneAppBackups(target);
                 Log(log, "Обновление завершено. Версия " + AppInfo.Version + ".");
                 if (!value.Silent && !value.NoLaunch)
                 {
                     LaunchGui(target, log);
                 }
+                PruneAppBackups(target);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                RestoreFile(Path.Combine(target, AppInfo.GuiFileName), backup);
-                RestoreFile(Path.Combine(target, AppInfo.CliFileName), backup);
-                RestoreFile(Path.Combine(target, AppInfo.SetupFileName), backup);
+                Exception rollbackError = null;
+                try
+                {
+                    if (payloadSwap != null && !string.IsNullOrEmpty(payloadSwap.BackupPath))
+                    {
+                        PayloadManager.RestoreBackupOrThrow(
+                            payload, payloadSwap.BackupPath, previousService,
+                            previousStrategy, previousIface, previousRunning,
+                            previousAutoStart);
+                    }
+                }
+                catch (Exception error)
+                {
+                    rollbackError = error;
+                }
+                try
+                {
+                    RestoreFile(Path.Combine(target, AppInfo.GuiFileName), backup);
+                    RestoreFile(Path.Combine(target, AppInfo.CliFileName), backup);
+                    RestoreFile(Path.Combine(target, AppInfo.SetupFileName), backup);
+                }
+                catch (Exception error)
+                {
+                    rollbackError = rollbackError ?? error;
+                }
+                if (rollbackError != null)
+                {
+                    throw new InvalidOperationException(
+                        "Обновление не удалось; откат также не завершён: " +
+                        rollbackError.Message, ex);
+                }
                 throw;
             }
         }
@@ -508,27 +554,25 @@ namespace ZapretControl
             return null;
         }
 
-        private static void AcquirePayload(
+        private static PayloadUpdateResult AcquirePayload(
             SetupOptions options, string target, Action<string> log)
         {
             string payload = AppPaths.TargetPayloadDirectory;
             if (!string.IsNullOrEmpty(options.PayloadZip))
             {
                 Log(log, "Payload из архива: " + options.PayloadZip);
-                PayloadManager.UpdateFromZip(
+                return PayloadManager.UpdateFromZip(
                     payload,
                     options.PayloadZip,
                     options.PayloadSha256,
                     false,
                     null);
-                return;
             }
             if (!string.IsNullOrEmpty(options.PayloadDirectory))
             {
                 Log(log, "Payload из папки: " + options.PayloadDirectory);
-                PayloadManager.UpdateFromDirectoryAt(
+                return PayloadManager.UpdateFromDirectoryAt(
                     payload, options.PayloadDirectory, false, null);
-                return;
             }
 
             string validationError;
@@ -537,7 +581,7 @@ namespace ZapretControl
             {
                 Log(log, "Сохранён существующий payload " +
                          PayloadManager.GetVersion(payload) + ".");
-                return;
+                return null;
             }
 
             string legacy = AppPaths.GetServicePayloadRoot();
@@ -551,7 +595,7 @@ namespace ZapretControl
                 Log(log, "Миграция payload из " + legacy + ".");
                 ServiceManager.StopServiceOnly(AppInfo.ServiceName);
                 PayloadManager.ImportPayload(legacy, payload);
-                return;
+                return null;
             }
 
             string zip = Path.Combine(
@@ -585,7 +629,7 @@ namespace ZapretControl
                     throw new InvalidOperationException(
                         "SHA256 payload не совпадает с закреплённым значением.");
                 }
-                PayloadManager.UpdateFromZip(
+                return PayloadManager.UpdateFromZip(
                     payload, zip, PayloadPin.Sha256, false, null);
             }
             finally

@@ -15,6 +15,7 @@ namespace ZapretControl
         private const string Usage =
             "usage: ZapretControl.Cli.exe --status|--toggle|--iface|--sync-iface|" +
             "--register-task|--unregister-task|--version|--selftest|--selftest-payload|" +
+            "--selftest-live-payload-rollback|" +
             "--manifest-check=<path>|--strategies|--strategy-command=<name>|" +
             "--install-service|--remove-service|--restart|--game-status|" +
             "--set-game-filter=<mode>|--ipset-status|--set-ipset=<state>|" +
@@ -77,6 +78,10 @@ namespace ZapretControl
                 if (command == "--selftest-payload")
                 {
                     return SelfTestPayload();
+                }
+                if (command == "--selftest-live-payload-rollback")
+                {
+                    return SelfTestLivePayloadRollback();
                 }
                 if (command.StartsWith("--manifest-check=", StringComparison.Ordinal))
                 {
@@ -1316,6 +1321,128 @@ namespace ZapretControl
 
         // Exercises ZIP extraction, payload validation, atomic swap, backup and
         // user-list preservation in a temporary folder without touching the SCM.
+        // This separate opt-in test briefly stops the installed service. Keep
+        // the unmodified archive if rollback fails so manual recovery is possible.
+        private static int SelfTestLivePayloadRollback()
+        {
+            if (!AdminCheck.IsAdministrator())
+            {
+                throw new InvalidOperationException("Тест требует прав администратора.");
+            }
+            string root = AppPaths.TargetPayloadDirectory;
+            string serviceRoot = AppPaths.GetServicePayloadRoot();
+            if (!AppPaths.IsInstalledLayout() ||
+                string.IsNullOrEmpty(serviceRoot) ||
+                !string.Equals(Path.GetFullPath(root).TrimEnd('\\'),
+                    Path.GetFullPath(serviceRoot).TrimEnd('\\'),
+                    StringComparison.OrdinalIgnoreCase) ||
+                ZapretService.GetStatus().State != ZapretState.Running)
+            {
+                throw new InvalidOperationException(
+                    "Тест требует установленный запущенный zapret и установленный CLI.");
+            }
+            if (System.Diagnostics.Process.GetProcessesByName("ZapretControl").Length > 0)
+            {
+                throw new InvalidOperationException(
+                    "Сначала выйдите из GUI через трей.");
+            }
+            string error;
+            if (!PayloadManager.ValidatePayloadRoot(root, out error))
+            {
+                throw new InvalidOperationException(error);
+            }
+            string binary = Path.Combine(root, @"bin\winws.exe");
+            string originalHash = HashUtil.ComputeSha256(binary);
+            string originalVersion = PayloadManager.GetVersion(root);
+            string originalStrategy = ServiceManager.GetCurrentStrategyName();
+            bool originalAutoStart = NativeService.IsAutoStart(AppInfo.ServiceName);
+            AppPaths.EnsureDirectory(AppPaths.StagingDirectory);
+            string token = Guid.NewGuid().ToString("N");
+            string goodZip = Path.Combine(
+                AppPaths.StagingDirectory, "rollback-rescue-" + token + ".zip");
+            string badZip = Path.Combine(
+                AppPaths.StagingDirectory, "rollback-test-" + token + ".zip");
+            bool restored = false;
+            try
+            {
+                System.IO.Compression.ZipFile.CreateFromDirectory(root, goodZip);
+                File.Copy(goodZip, badZip);
+                using (System.IO.Compression.ZipArchive archive =
+                    System.IO.Compression.ZipFile.Open(
+                        badZip, System.IO.Compression.ZipArchiveMode.Update))
+                {
+                    System.IO.Compression.ZipArchiveEntry entry = null;
+                    foreach (System.IO.Compression.ZipArchiveEntry candidate in archive.Entries)
+                    {
+                        if (string.Equals(
+                                candidate.FullName.Replace('\\', '/'),
+                                "bin/winws.exe",
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            entry = candidate;
+                            break;
+                        }
+                    }
+                    if (entry == null)
+                    {
+                        throw new InvalidOperationException(
+                            "Архив не содержит bin/winws.exe.");
+                    }
+                    string entryName = entry.FullName;
+                    entry.Delete();
+                    entry = archive.CreateEntry(entryName);
+                    using (Stream output = entry.Open())
+                    {
+                        byte[] invalid = Encoding.ASCII.GetBytes("not-an-executable");
+                        output.Write(invalid, 0, invalid.Length);
+                    }
+                }
+                string failure = null;
+                try
+                {
+                    PayloadManager.UpdateFromZip(root, badZip, null, true, null);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    failure = ex.Message;
+                }
+                restored = failure != null &&
+                    failure.IndexOf("Новая служба не запустилась",
+                        StringComparison.Ordinal) >= 0 &&
+                    ZapretService.GetStatus().State == ZapretState.Running &&
+                    string.Equals(originalHash, HashUtil.ComputeSha256(binary),
+                        StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(originalVersion, PayloadManager.GetVersion(root),
+                        StringComparison.Ordinal) &&
+                    string.Equals(originalStrategy,
+                        ServiceManager.GetCurrentStrategyName(),
+                        StringComparison.OrdinalIgnoreCase) &&
+                    originalAutoStart == NativeService.IsAutoStart(AppInfo.ServiceName);
+                if (!restored)
+                {
+                    throw new InvalidOperationException(
+                        "Откат не подтверждён: " + (failure ?? "обновление вернуло успех") +
+                        ". Резервный архив: " + goodZip);
+                }
+                Console.WriteLine(
+                    "selftest-live-payload-rollback=OK service=Running " +
+                    "binary_sha256=restored strategy=restored start_type=restored");
+                return 0;
+            }
+            finally
+            {
+                PayloadManager.TryDelete(badZip);
+                if (restored)
+                {
+                    PayloadManager.TryDelete(goodZip);
+                }
+                else
+                {
+                    Console.Error.WriteLine("rescue_zip=" + goodZip);
+                }
+            }
+        }
+
         private static int SelfTestPayload()
         {
             string temp = Path.Combine(
@@ -1361,7 +1488,8 @@ namespace ZapretControl
                 string zip2 = Path.Combine(temp, "two.zip");
                 System.IO.Compression.ZipFile.CreateFromDirectory(
                     source, zip2, System.IO.Compression.CompressionLevel.Optimal, false);
-                PayloadManager.UpdateFromZip(target, zip2, null, false, null);
+                PayloadUpdateResult swapped = PayloadManager.UpdateFromZip(
+                    target, zip2, null, false, null);
                 if (PayloadManager.GetVersion(target) != "9.9.10" ||
                     !File.Exists(Path.Combine(target, @"lists\list-general-user.txt")) ||
                     File.ReadAllText(Path.Combine(target, @"lists\list-general-user.txt"))
@@ -1373,6 +1501,53 @@ namespace ZapretControl
                 if (PayloadManager.ListBackups(target).Count == 0)
                 {
                     Console.Error.WriteLine("selftest-payload failed: backup was not created");
+                    return 1;
+                }
+                // Simulate Setup failing after AcquirePayload: restore the
+                // exact backup, not whichever backup happens to be newest.
+                PayloadManager.RestoreBackupOrThrow(target, swapped.BackupPath,
+                    false, "general", 0, false);
+                if (PayloadManager.GetVersion(target) != "9.9.9" ||
+                    !File.ReadAllText(Path.Combine(target, @"lists\list-general-user.txt"))
+                        .Contains("user.example"))
+                {
+                    Console.Error.WriteLine("selftest-payload failed: setup rollback");
+                    return 1;
+                }
+                bool failedStartRejected = false;
+                try
+                {
+                    PayloadManager.RequireServiceStarted(true, false, "simulated");
+                }
+                catch (InvalidOperationException)
+                {
+                    failedStartRejected = true;
+                }
+                if (!failedStartRejected)
+                {
+                    Console.Error.WriteLine("selftest-payload failed: failed service start");
+                    return 1;
+                }
+                PayloadManager.RequireServiceStarted(false, false, null);
+                bool swapFailure = false;
+                try
+                {
+                    PayloadManager.UpdateFromZipWithAfterSwap(
+                        target, zip2, null, false, null, delegate
+                        {
+                            throw new InvalidOperationException("simulated post-swap failure");
+                        });
+                }
+                catch (InvalidOperationException)
+                {
+                    swapFailure = true;
+                }
+                if (!swapFailure ||
+                    PayloadManager.GetVersion(target) != "9.9.9" ||
+                    !File.ReadAllText(Path.Combine(target, @"lists\list-general-user.txt"))
+                        .Contains("user.example"))
+                {
+                    Console.Error.WriteLine("selftest-payload failed: post-swap rollback");
                     return 1;
                 }
                 if (ZapretService.GetStatus().State.ToString() != before)
@@ -1862,6 +2037,73 @@ namespace ZapretControl
                 Console.Error.WriteLine("selftest failed: OperationGuard exit");
                 return 1;
             }
+            if (AutostartManager.SetEnabledForSid(
+                    true, @"C:\test.exe", "S-1-invalid"))
+            {
+                Console.Error.WriteLine("selftest failed: invalid autostart SID");
+                return 1;
+            }
+            // CI runners may execute tests as a session-0 service with no
+            // logged-on user. The interactive check applies to GUI sessions.
+            if (System.Diagnostics.Process.GetCurrentProcess().SessionId != 0)
+            {
+                string interactiveSid = AutostartManager.InteractiveUserSid();
+                string testKeyPath = @"Software\ZapretControl\AutostartTest-" +
+                    Guid.NewGuid().ToString("N");
+                using (Microsoft.Win32.RegistryKey interactiveHive =
+                    Microsoft.Win32.Registry.Users.OpenSubKey(interactiveSid, true))
+                {
+                    if (interactiveHive == null)
+                    {
+                        Console.Error.WriteLine("selftest failed: interactive hive missing");
+                        return 1;
+                    }
+                    try
+                    {
+                        if (!AutostartManager.SetEnabledForSidAt(
+                                true, @"C:\test.exe", interactiveSid,
+                                testKeyPath, "SelfTest"))
+                        {
+                            Console.Error.WriteLine("selftest failed: autostart registry write");
+                            return 1;
+                        }
+                        using (Microsoft.Win32.RegistryKey written =
+                            interactiveHive.OpenSubKey(testKeyPath))
+                        {
+                            if (written == null ||
+                                (string)written.GetValue("SelfTest", "") !=
+                                    "\"C:\\test.exe\" --autostart")
+                            {
+                                Console.Error.WriteLine(
+                                    "selftest failed: autostart value or SID");
+                                return 1;
+                            }
+                        }
+                        if (!AutostartManager.SetEnabledForSidAt(
+                                false, @"C:\test.exe", interactiveSid,
+                                testKeyPath, "SelfTest"))
+                        {
+                            Console.Error.WriteLine(
+                                "selftest failed: autostart registry delete");
+                            return 1;
+                        }
+                        using (Microsoft.Win32.RegistryKey written =
+                            interactiveHive.OpenSubKey(testKeyPath))
+                        {
+                            if (written != null && written.GetValue("SelfTest") != null)
+                            {
+                                Console.Error.WriteLine(
+                                    "selftest failed: autostart value still exists");
+                                return 1;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        interactiveHive.DeleteSubKeyTree(testKeyPath, false);
+                    }
+                }
+            }
             ConnectionTestReport emptyTests = new ConnectionTestReport("dpi");
             HomeCheckReport home = new HomeCheckReport(
                 emptyTests, true, true, false, "актуален", DateTime.Now);
@@ -2177,7 +2419,6 @@ namespace ZapretControl
             {
                 return "embedded key accepted a foreign signature";
             }
-
             DataDocument expired = DataDocumentParser.Parse(
                 validJson.Replace(
                     "2099-12-31T23:59:59Z", "2000-01-01T00:00:00Z"),

@@ -1,16 +1,63 @@
 using System;
 using System.Threading;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using Microsoft.Win32;
 
 namespace ZapretControl
 {
-    // Opt-in per-user autostart. The GUI needs elevation, so this is off by
-    // default and only writes HKCU; Setup and services never touch it.
+    // Opt-in autostart for the logged-on user, even when another administrator
+    // supplies UAC credentials. Setup and services never touch this setting.
     internal static class AutostartManager
     {
         private const string RunKey =
             @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string ValueName = "ZapretControl";
+        private const int WtsUserName = 5;
+        private const int WtsDomainName = 7;
+
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool WTSQuerySessionInformation(
+            IntPtr server, int sessionId, int infoClass,
+            out IntPtr buffer, out int bytes);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr buffer);
+
+        private static string SessionField(int sessionId, int field)
+        {
+            IntPtr buffer;
+            int bytes;
+            if (!WTSQuerySessionInformation(
+                    IntPtr.Zero, sessionId, field, out buffer, out bytes))
+            {
+                throw new InvalidOperationException("Не удалось определить пользователя сеанса.");
+            }
+            try
+            {
+                return Marshal.PtrToStringUni(buffer) ?? string.Empty;
+            }
+            finally
+            {
+                WTSFreeMemory(buffer);
+            }
+        }
+
+        internal static string InteractiveUserSid()
+        {
+            int session = Process.GetCurrentProcess().SessionId;
+            string user = SessionField(session, WtsUserName);
+            string domain = SessionField(session, WtsDomainName);
+            if (string.IsNullOrEmpty(user))
+            {
+                throw new InvalidOperationException("Интерактивный пользователь не найден.");
+            }
+            NTAccount account = new NTAccount(
+                string.IsNullOrEmpty(domain) ? user : domain + "\\" + user);
+            return ((SecurityIdentifier)account.Translate(
+                typeof(SecurityIdentifier))).Value;
+        }
 
         internal static bool SetEnabled(bool enabled, string executablePath)
         {
@@ -20,24 +67,70 @@ namespace ZapretControl
             }
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKey))
+                // HKCU of an elevated process may belong to the administrator
+                // who supplied UAC credentials, not the logged-on user.
+                return SetEnabledForSid(
+                    enabled, executablePath, InteractiveUserSid());
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        internal static bool SetEnabledForSid(
+            bool enabled, string executablePath, string sid)
+        {
+            return SetEnabledForSidAt(
+                enabled, executablePath, sid, RunKey, ValueName);
+        }
+
+        // The alternate path lets the selftest exercise the real HKEY_USERS
+        // write without touching the user's actual Run key.
+        internal static bool SetEnabledForSidAt(
+            bool enabled, string executablePath, string sid,
+            string keyPath, string valueName)
+        {
+            if (string.IsNullOrEmpty(executablePath) ||
+                string.IsNullOrEmpty(sid) ||
+                string.IsNullOrEmpty(keyPath) ||
+                string.IsNullOrEmpty(valueName))
+            {
+                return false;
+            }
+            try
+            {
+                if (!string.Equals(new SecurityIdentifier(sid).Value, sid,
+                        StringComparison.Ordinal))
                 {
-                    if (key == null)
+                    return false;
+                }
+                // The interactive user's hive is mounted under HKEY_USERS
+                // while they are logged on. Never silently fall back to HKCU.
+                using (RegistryKey hive = Registry.Users.OpenSubKey(sid, true))
+                {
+                    if (hive == null)
                     {
                         return false;
                     }
-                    if (enabled)
+                    using (RegistryKey key = hive.CreateSubKey(keyPath))
                     {
-                        key.SetValue(
-                            ValueName,
-                            "\"" + executablePath + "\" --autostart",
-                            RegistryValueKind.String);
+                        if (key == null)
+                        {
+                            return false;
+                        }
+                        if (enabled)
+                        {
+                            key.SetValue(valueName,
+                                "\"" + executablePath + "\" --autostart",
+                                RegistryValueKind.String);
+                        }
+                        else
+                        {
+                            key.DeleteValue(valueName, false);
+                        }
+                        return true;
                     }
-                    else
-                    {
-                        key.DeleteValue(ValueName, false);
-                    }
-                    return true;
                 }
             }
             catch (Exception)

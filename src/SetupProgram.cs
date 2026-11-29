@@ -129,6 +129,35 @@ namespace ZapretControl
             {
                 SetupEngine.Update(options, log);
             }
+            else if (mode == "selftest-update-rollback")
+            {
+                if (string.IsNullOrEmpty(options.PayloadZip) ||
+                    !File.Exists(options.PayloadZip))
+                {
+                    throw new InvalidOperationException(
+                        "Для теста нужен существующий /payload=<zip>.");
+                }
+                bool injected = false;
+                try
+                {
+                    SetupEngine.UpdateWithAfterAcquire(options, log, delegate
+                    {
+                        injected = true;
+                        throw new InvalidOperationException(
+                            "simulated failure after AcquirePayload");
+                    });
+                }
+                catch (InvalidOperationException ex)
+                {
+                    if (!injected || ex.Message.IndexOf(
+                            "simulated failure after AcquirePayload",
+                            StringComparison.Ordinal) < 0)
+                    {
+                        throw;
+                    }
+                }
+                Output("selftest-update-rollback=OK");
+            }
             else if (mode == "repair")
             {
                 SetupEngine.Repair(options, log);
@@ -365,6 +394,14 @@ namespace ZapretControl
                 {
                     mode = "selftest";
                     return true;
+                }
+                if (lower == "--selftest-update-rollback")
+                {
+                    SetMode(ref mode, ref modeSet, "selftest-update-rollback", out error);
+                    if (error != null) { return false; }
+                    explicitSilent = true;
+                    options.Silent = true;
+                    continue;
                 }
                 if (lower == "--version" || lower == "/version")
                 {

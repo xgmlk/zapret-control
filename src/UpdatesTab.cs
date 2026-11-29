@@ -328,6 +328,8 @@ namespace ZapretControl
             SetState(_checkStatus,
                 automatic ? "Автоматическое обновление payload…" : "Обновляю payload…",
                 AmberColor);
+            try
+            {
             ConnectionTestReport baseline = null;
             if (automatic)
             {
@@ -370,13 +372,6 @@ namespace ZapretControl
             {
                 error = ex;
             }
-            finally
-            {
-                OperationGuard.Exit();
-            }
-            _busy = false;
-            _updatePayload.Enabled = true;
-            _updateApp.Enabled = _result.AppUpdateAvailable && AppPaths.IsInstalledLayout();
             _payloadCurrent.Text = PayloadManager.GetVersion(AppPaths.ResolvePayloadRoot());
             if (error != null)
             {
@@ -445,6 +440,16 @@ namespace ZapretControl
                 {
                     ShowInfo(text);
                 }
+            }
+            }
+            finally
+            {
+                _busy = false;
+                OperationGuard.Exit();
+                _updatePayload.Enabled = _result != null &&
+                    _result.PayloadUpdateAvailable;
+                _updateApp.Enabled = _result != null &&
+                    _result.AppUpdateAvailable && AppPaths.IsInstalledLayout();
             }
         }
 

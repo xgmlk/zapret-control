@@ -192,6 +192,20 @@ namespace ZapretControl
             bool installService,
             Downloader.ProgressHandler progress)
         {
+            return UpdateFromZipWithAfterSwap(
+                targetRoot, zipPath, expectedSha256, installService, progress, null);
+        }
+
+        // Test hook: throws after the atomic swap, before a service can be
+        // installed. Production callers always pass null.
+        internal static PayloadUpdateResult UpdateFromZipWithAfterSwap(
+            string targetRoot,
+            string zipPath,
+            string expectedSha256,
+            bool installService,
+            Downloader.ProgressHandler progress,
+            Action afterSwap)
+        {
             if (!File.Exists(zipPath))
             {
                 throw new InvalidOperationException("Архив обновления не найден: " + zipPath);
@@ -231,6 +245,8 @@ namespace ZapretControl
             bool wasRunning = ZapretService.GetStatus().State == ZapretState.Running;
             bool serviceInstalled = NativeService.Exists(AppInfo.ServiceName);
             bool manageService = serviceInstalled && IsServiceRoot(root);
+            bool? oldAutoStart = manageService
+                ? (bool?)NativeService.IsAutoStart(AppInfo.ServiceName) : null;
             string oldStrategy = ServiceManager.GetCurrentStrategyName();
             int iface = AppPaths.GetServiceIfaceIndex();
             IfaceStatus ifaceStatus = IfaceStatusProvider.GetStatus();
@@ -279,19 +295,15 @@ namespace ZapretControl
                     Directory.Move(root, backup);
                 }
 
-                try
+                Directory.Move(newRoot, root);
+                if (Directory.Exists(stateDirectory))
                 {
-                    Directory.Move(newRoot, root);
-                    if (Directory.Exists(stateDirectory))
-                    {
-                        RestoreUserState(stateDirectory, root);
-                    }
-                    EnsureDefaultUserLists(root);
+                    RestoreUserState(stateDirectory, root);
                 }
-                catch (Exception)
+                EnsureDefaultUserLists(root);
+                if (afterSwap != null)
                 {
-                    TryRestoreBackup(root, backup, installService, oldStrategy, iface, wasRunning);
-                    throw;
+                    afterSwap();
                 }
 
                 string strategyName = string.Empty;
@@ -317,27 +329,17 @@ namespace ZapretControl
                                   "\" отсутствует в новой версии; выбрана \"" +
                                   strategyName + "\".";
                     }
-                    try
+                    ServiceInstallResult installResult = ServiceManager.Install(
+                        root, strategyPath, wasRunning, iface);
+                    reinstalled = true;
+                    started = installResult.ServiceRunning;
+                    RequireServiceStarted(wasRunning, installResult.Started,
+                        installResult.Error);
+                    if (!string.IsNullOrEmpty(installResult.Error))
                     {
-                        ServiceInstallResult installResult = ServiceManager.Install(
-                            root, strategyPath, wasRunning, iface);
-                        reinstalled = true;
-                        started = installResult.ServiceRunning;
-                        if (!string.IsNullOrEmpty(installResult.Error))
-                        {
-                            warning = string.IsNullOrEmpty(warning)
-                                ? installResult.Error
-                                : warning + " " + installResult.Error;
-                        }
-                    }
-                    catch (Exception)
-                    {
-                        if (backup != null)
-                        {
-                            TryRestoreBackup(
-                                root, backup, installService, oldStrategy, iface, wasRunning);
-                        }
-                        throw;
+                        warning = string.IsNullOrEmpty(warning)
+                            ? installResult.Error
+                            : warning + " " + installResult.Error;
                     }
                 }
                 // When installService=false the caller (Setup) reinstalls or
@@ -357,11 +359,13 @@ namespace ZapretControl
             }
             catch (Exception ex)
             {
-                if (backup != null && Directory.Exists(backup) && !Directory.Exists(root))
+                if (backup != null && Directory.Exists(backup))
                 {
-                    TryRestoreBackup(root, backup, installService, oldStrategy, iface, wasRunning);
+                    RestoreBackupOrThrow(
+                        root, backup, installService, oldStrategy, iface, wasRunning,
+                        oldAutoStart);
                     throw new InvalidOperationException(
-                        "Обновление не удалось, выполнени откат к резервной копии. " +
+                        "Обновление не удалось, выполнен откат к резервной копии. " +
                         ex.Message, ex);
                 }
                 throw;
@@ -708,36 +712,70 @@ namespace ZapretControl
             File.Copy(source, target, true);
         }
 
-        private static void TryRestoreBackup(
-            string root,
-            string backup,
-            bool installService,
-            string strategy,
-            int iface,
-            bool start)
+        internal static void RestoreBackupOrThrow(
+            string root, string backup, bool installService,
+            string strategy, int iface, bool start, bool? autoStart = null)
         {
             if (string.IsNullOrEmpty(backup) || !Directory.Exists(backup))
             {
-                return;
+                throw new InvalidOperationException("Резервная копия payload отсутствует.");
             }
-            try
+            string error;
+            if (!ValidatePayloadRoot(backup, out error))
             {
-                if (Directory.Exists(root))
+                throw new InvalidOperationException("Резервная копия повреждена: " + error);
+            }
+            if (installService && NativeService.Exists(AppInfo.ServiceName))
+            {
+                ServiceManager.StopAndDelete(AppInfo.ServiceName);
+            }
+            if (Directory.Exists(root))
+            {
+                string failed = root + ".failed-" + Guid.NewGuid().ToString("N");
+                Directory.Move(root, failed);
+                try
                 {
-                    TryDeleteDirectory(root);
+                    Directory.Move(backup, root);
                 }
+                catch
+                {
+                    Directory.Move(failed, root);
+                    throw;
+                }
+                TryDeleteDirectory(failed);
+            }
+            else
+            {
                 Directory.Move(backup, root);
-                if (installService)
+            }
+            if (installService)
+            {
+                string path = ServiceManager.ChooseDefaultStrategy(root, strategy);
+                if (string.IsNullOrEmpty(path))
                 {
-                    string path = ServiceManager.ChooseDefaultStrategy(root, strategy);
-                    if (!string.IsNullOrEmpty(path))
-                    {
-                        ServiceManager.Install(root, path, start, iface);
-                    }
+                    throw new InvalidOperationException("В прежнем payload нет стратегии.");
+                }
+                ServiceInstallResult restored = ServiceManager.Install(root, path, start, iface);
+                if (autoStart.HasValue)
+                {
+                    NativeService.SetAutoStart(AppInfo.ServiceName, autoStart.Value);
+                }
+                if (start && !restored.Started)
+                {
+                    throw new InvalidOperationException(
+                        "Не удалось запустить прежнюю службу: " + restored.Error);
                 }
             }
-            catch (Exception)
+        }
+
+        internal static void RequireServiceStarted(
+            bool requested, bool started, string error)
+        {
+            if (requested && !started)
             {
+                throw new InvalidOperationException(
+                    "Новая служба не запустилась: " +
+                    (error ?? "нет состояния Running"));
             }
         }
 
