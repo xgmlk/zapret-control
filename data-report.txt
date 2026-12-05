@@ -1,8 +1,8 @@
-seq=25
+seq=26
 fronts=20
 fronts_source=https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt
 dc=5
 payload=2.0.0
 bytes=3523
-generated_utc=2026-12-05T08:07:47Z
-valid_until=2027-01-04T08:07:47Z
+generated_utc=2026-12-05T20:44:13Z
+valid_until=2027-01-04T20:44:13Z
