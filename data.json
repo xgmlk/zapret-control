@@ -1,8 +1,8 @@
 {
     "schema":  1,
-    "seq":  66,
-    "generated_utc":  "2026-12-25T18:52:43Z",
-    "valid_until":  "2027-01-24T18:52:43Z",
+    "seq":  67,
+    "generated_utc":  "2026-12-26T06:19:24Z",
+    "valid_until":  "2027-01-25T06:19:24Z",
     "telegram":  {
                      "web_host":  "web.telegram.org",
                      "front_host":  "kws{dc}.{front}",
